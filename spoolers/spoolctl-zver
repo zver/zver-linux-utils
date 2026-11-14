@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# spoolctl-zver — обертка над spoolctl: добавляет поддержку stdin в `add`.
+#
+#   date | spoolctl-zver add --stdin [флаги spoolctl] -- myscript.sh args...
+#
+# Без --stdin обертка stdin не трогает, и `add` работает точно как в spoolctl
+# (поэтому безопасно использовать в циклах, cron, из агентов и т.д.).
+#
+# Как работает (с --stdin):
+#   1. stdin читается ОДИН раз и сохраняется в файл <каталог БД>/stdin/in.XXXXXX
+#   2. в очередь ставится задача:  spoolctl-zver __run <файл> -- myscript.sh args...
+#   3. при каждом запуске (включая ретраи) воркер скармливает этот файл команде
+#      на stdin, так что `date` (или что там было в пайпе) не выполняется повторно
+#   4. файл удаляется после успешного завершения задачи
+#
+# Доп. команды и флаги обертки:
+#   add --stdin                 прочитать stdin до конца и передать его команде задачи
+#   stdin-gc [--dry-run]        удалить осиротевшие файлы stdin (отмененные/pruned задачи):
+#                               файлы старше SPOOLCTL_ZVER_GC_MINUTES минут, на которые
+#                               не ссылается ни одна queued/running/failed/dead задача
+#   любая другая команда        передается в spoolctl как есть
+#
+# Переменные окружения:
+#   SPOOLCTL_BIN              путь к spoolctl (по умолчанию: spoolctl из PATH)
+#   SPOOLCTL_ZVER_DIR         каталог для файлов stdin (по умолчанию: <каталог БД>/stdin)
+#   SPOOLCTL_ZVER_KEEP=1      не удалять файл stdin после успешного выполнения
+#   SPOOLCTL_ZVER_GC_MINUTES  минимальный возраст файла (в минутах) для stdin-gc
+#                             (по умолчанию: 1440, т.е. сутки)
+
+set -o pipefail
+
+PROG=spoolctl-zver
+SPOOLCTL=${SPOOLCTL_BIN:-spoolctl}
+GC_MINUTES=${SPOOLCTL_ZVER_GC_MINUTES:-1440}   # stdin-gc: мин. возраст файла, минут
+STDIN_TMP=""   # временный файл, который нужно убрать при аварийном выходе
+
+die() { echo "$PROG: $1" >&2; exit "${2:-1}"; }
+
+# jget key1 key2 ... : читает JSON из stdin, печатает значение по пути ключей
+jget() {
+  python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    for k in sys.argv[1:]:
+        d = d[k]
+    if isinstance(d, bool):
+        d = str(d).lower()
+    print("" if d is None else d)
+except Exception:
+    pass
+' "$@"
+}
+
+self_path() {
+  local src=${BASH_SOURCE[0]}
+  printf '%s/%s\n' "$(cd "$(dirname "$src")" && pwd -P)" "$(basename "$src")"
+}
+
+# Каталог для файлов stdin: рядом с БД очереди (или SPOOLCTL_ZVER_DIR)
+stdin_dir() {
+  local db=${1:-} d
+  if [ -n "${SPOOLCTL_ZVER_DIR:-}" ]; then
+    d=$SPOOLCTL_ZVER_DIR
+  else
+    [ -n "$db" ] || db=${SPOOLCTL_DB:-}
+    if [ -z "$db" ]; then
+      db=$("$SPOOLCTL" config-show --json 2>/dev/null | jget data values db_path)
+    fi
+    [ -n "$db" ] || db=./.spoolctl/queue.db
+    d=$(dirname "$db")/stdin
+  fi
+  case $d in /*) ;; *) d=$PWD/${d#./} ;; esac
+  printf '%s\n' "$d"
+}
+
+# ---------------------------------------------------------------- __run ----
+# Выполняется воркером: spoolctl-zver __run <файл> -- cmd args...
+cmd_run() {
+  local f=${1:-} rc
+  [ -n "$f" ] || die "__run: не указан файл stdin" 2
+  shift
+  if [ "${1:-}" = "--" ]; then shift; fi
+  [ $# -gt 0 ] || die "__run: не указана команда" 2
+  # Явная ошибка лучше, чем тихий запуск команды с пустым stdin
+  [ -r "$f" ] || die "файл stdin не найден: $f" 66
+
+  "$@" < "$f"
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "${SPOOLCTL_ZVER_KEEP:-}" ]; then
+    rm -f -- "$f"
+  fi
+  return "$rc"
+}
+
+# ------------------------------------------------------------------ add ----
+cmd_add() {
+  local orig=("$@") pre=() cmd=() db="" json=0 capture=0 sep=0 a
+
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    if [ "$a" = "--" ]; then sep=1; cmd=("$@"); break; fi
+    case $a in
+      --stdin)    capture=1 ;;
+      --json)     json=1 ;;
+      --db)       db=${1-}; pre+=("$a"); if [ $# -gt 0 ]; then pre+=("$1"); shift; fi ;;
+      --db=*)     db=${a#--db=}; pre+=("$a") ;;
+      -c)         die "флаг -c не поддерживается, используйте: add ... -- команда арг..." 2 ;;
+      *)          pre+=("$a") ;;
+    esac
+  done
+
+  # Нет `--` или команды (например, `add --help`): пусть разбирается сам spoolctl
+  if [ "$sep" -eq 0 ] || [ ${#cmd[@]} -eq 0 ]; then
+    if [ "$capture" -eq 1 ]; then die "add --stdin: после -- нужна команда" 2; fi
+    exec "$SPOOLCTL" add ${orig[@]+"${orig[@]}"}
+  fi
+
+  # Без --stdin обертка ничего не читает: обычный spoolctl add
+  if [ "$capture" -eq 0 ]; then
+    local jflag=()
+    if [ "$json" -eq 1 ]; then jflag=(--json); fi
+    exec "$SPOOLCTL" add ${jflag[@]+"${jflag[@]}"} ${pre[@]+"${pre[@]}"} -- "${cmd[@]}"
+  fi
+
+  # --- сохраняем stdin на диск ---
+  local dir
+  dir=$(stdin_dir "$db") || exit 1
+  ( umask 077; mkdir -p "$dir" ) || die "не удалось создать каталог $dir"
+  STDIN_TMP=$(umask 077; mktemp "$dir/in.XXXXXX") || die "mktemp не удался в $dir"
+  trap 'if [ -n "$STDIN_TMP" ]; then rm -f -- "$STDIN_TMP"; fi' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  cat > "$STDIN_TMP" || die "не удалось записать stdin в $STDIN_TMP"
+
+  # --- ставим задачу в очередь ---
+  local self out rc id dedup msg
+  self=$(self_path)
+  out=$("$SPOOLCTL" add --json ${pre[@]+"${pre[@]}"} -- "$self" __run "$STDIN_TMP" -- "${cmd[@]}")
+  rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    if [ "$json" -eq 1 ]; then
+      printf '%s\n' "$out"
+    else
+      msg=$(printf '%s' "$out" | jget error message)
+      printf '%s: %s\n' "$PROG" "${msg:-$out}" >&2
+    fi
+    exit "$rc"
+  fi
+
+  id=$(printf '%s' "$out" | jget data job_id)
+  dedup=$(printf '%s' "$out" | jget data deduplicated)
+
+  # Задача принята — файл теперь принадлежит ей (кроме случая дедупликации по --key:
+  # тогда работает старая задача со своим stdin, а новый файл не нужен и удалится в trap)
+  if [ "$dedup" != "true" ]; then STDIN_TMP=""; fi
+
+  if [ "$json" -eq 1 ]; then
+    printf '%s\n' "$out"
+  elif [ "$dedup" = "true" ]; then
+    echo "Job $id is already active (deduplicated by --key); new stdin discarded"
+  else
+    echo "Added job $id"
+  fi
+  exit 0
+}
+
+# -------------------------------------------------------------- stdin-gc ----
+# Удаляет файлы in.* старше GC_MINUTES минут (SPOOLCTL_ZVER_GC_MINUTES, по умолчанию
+# 1440), на которые не ссылается ни одна queued/running/failed/dead задача.
+# При любой неопределенности ничего не удаляет.
+cmd_gc() {
+  local db="" dry=0 dbargs=() a dir refs="" out st f
+  case $GC_MINUTES in
+    ''|*[!0-9]*) die "stdin-gc: SPOOLCTL_ZVER_GC_MINUTES должно быть целым числом минут, а не '$GC_MINUTES'" 2 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+      --db)      db=${1-}; dbargs=("$a" "${1-}"); if [ $# -gt 0 ]; then shift; fi ;;
+      --db=*)    db=${a#--db=}; dbargs=("$a") ;;
+      --dry-run) dry=1 ;;
+      *)         die "stdin-gc: неизвестный флаг $a" 2 ;;
+    esac
+  done
+
+  dir=$(stdin_dir "$db")
+  [ -d "$dir" ] || { echo "Нечего чистить: $dir не существует"; return 0; }
+
+  for st in queued running failed dead; do
+    out=$("$SPOOLCTL" list --json --state "$st" --limit 1000 ${dbargs[@]+"${dbargs[@]}"}) \
+      || die "stdin-gc: не удалось получить список задач ($st), ничего не удалено"
+    [ "$(printf '%s' "$out" | jget data count)" -lt 1000 ] 2>/dev/null \
+      || die "stdin-gc: не удалось надежно прочитать список ($st), ничего не удалено"
+    refs+=$out$'\n'
+  done
+
+  find "$dir" -maxdepth 1 -type f -name 'in.*' -mmin +"$GC_MINUTES" -print | while IFS= read -r f; do
+    # сравниваем по имени файла (ASCII), чтобы не зависеть от JSON-экранирования пути
+    if printf '%s' "$refs" | grep -qF -- "$(basename "$f")"; then continue; fi
+    if [ "$dry" -eq 1 ]; then echo "would remove $f"; else rm -f -- "$f" && echo "removed $f"; fi
+  done
+}
+
+# ------------------------------------------------------------------ main ----
+case ${1:-} in
+  add)       shift; cmd_add "$@" ;;
+  stdin-gc)  shift; cmd_gc "$@" ;;
+  __run)     shift; cmd_run "$@"; exit $? ;;
+  *)         exec "$SPOOLCTL" "$@" ;;
+esac
