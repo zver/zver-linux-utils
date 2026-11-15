@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+#
+# images2video.sh — собирает видео из набора картинок (jpg/png), где каждая
+# картинка — один кадр. Результат: MP4 (H.264 + AAC, yuv420p, faststart),
+# который корректно воспроизводится в Telegram.
+#
+# Использование:
+#   images2video.sh [--fps N] [--output FILE.mp4] ФАЙЛ [ФАЙЛ...]
+#   images2video.sh [--fps N] [--output FILE.mp4] 'ШАБЛОН'
+#
+# Подробности: images2video.sh --help
+
+export LC_ALL=C            # предсказуемая сортировка и десятичная точка в awk
+set -o pipefail
+shopt -s globstar 2>/dev/null || true
+
+PROG=${0##*/}
+MAX_SIDE=1920              # максимальный размер кадра по большей стороне
+MIN_OUT_FPS=24             # минимальная частота кадров самого видеофайла
+
+die() {
+    printf '%s: ошибка: %s\n' "$PROG" "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+Использование:
+  $PROG [--fps N] [--output FILE.mp4] ФАЙЛ [ФАЙЛ...]
+  $PROG [--fps N] [--output FILE.mp4] 'ШАБЛОН'
+
+Собирает видео из картинок jpg/png (одна картинка = один кадр).
+
+Аргументы:
+  ФАЙЛ...        список файлов; порядок кадров = порядок аргументов
+  'ШАБЛОН'       glob-шаблон в кавычках (например 'frames/*.png');
+                 найденные файлы сортируются по полному имени
+
+Флаги:
+  --fps N        кадров в секунду (число > 0, по умолчанию 1; можно дробное)
+  --output FILE  путь к результату (должен иметь расширение .mp4);
+                 без флага файл создаётся во временной директории (mktemp),
+                 а его полный путь выводится в stdout
+  -h, --help     эта справка
+
+Код возврата: 0 при успехе, иначе не 0 (текст ошибки — в stderr).
+EOF
+}
+
+# ---------------------------------------------------------------- аргументы --
+fps=1
+output=""
+output_given=0
+inputs=()
+
+while (( $# > 0 )); do
+    case $1 in
+        -h|--help)
+            usage; exit 0 ;;
+        --fps)
+            (( $# >= 2 )) || die "флагу --fps нужно значение"
+            fps=$2; shift 2 ;;
+        --fps=*)
+            fps=${1#*=}; shift ;;
+        --output)
+            (( $# >= 2 )) || die "флагу --output нужно значение"
+            output=$2; output_given=1; shift 2 ;;
+        --output=*)
+            output=${1#*=}; output_given=1; shift ;;
+        --)
+            shift; inputs+=("$@"); break ;;
+        -?*)
+            die "неизвестный флаг: $1 (см. --help)" ;;
+        *)
+            inputs+=("$1"); shift ;;
+    esac
+done
+
+(( ${#inputs[@]} > 0 )) || die "не переданы файлы или шаблон (см. --help)"
+if (( output_given )) && [[ -z $output ]]; then
+    die "пустое значение --output"
+fi
+
+# -------------------------------------------------------------- зависимости --
+command -v ffmpeg  >/dev/null 2>&1 || die "не найден ffmpeg — установите его"
+command -v ffprobe >/dev/null 2>&1 || die "не найден ffprobe (входит в пакет ffmpeg)"
+encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null)
+[[ $encoders == *libx264* ]] || die "ffmpeg собран без кодека libx264"
+[[ $encoders == *" aac "* ]] || die "ffmpeg собран без кодека aac"
+
+# --------------------------------------------------------------------- fps --
+[[ $fps =~ ^[0-9]+([.][0-9]+)?$ ]] || die "некорректное значение --fps: '$fps'"
+awk -v f="$fps" 'BEGIN { exit !(f > 0 && f <= 120) }' \
+    || die "--fps должен быть больше 0 и не больше 120 (получено: $fps)"
+
+# -------------------------------------------------------- список картинок ----
+has_glob_chars() { [[ $1 == *[*?[]* ]]; }
+
+# Раскрывает шаблон и печатает найденные пути, разделённые NUL.
+expand_glob() {
+    local pattern=$1
+    local IFS=''                  # без разбиения слов, но с раскрытием glob
+    local -a found
+    shopt -s nullglob
+    # shellcheck disable=SC2206
+    found=( $pattern )
+    (( ${#found[@]} > 0 )) && printf '%s\0' "${found[@]}"
+}
+
+files=()
+for arg in "${inputs[@]}"; do
+    if [[ -e $arg ]]; then
+        files+=("$arg")                       # обычный файл: порядок как задан
+    elif has_glob_chars "$arg"; then
+        matched=()
+        while IFS= read -r -d '' path; do
+            matched+=("$path")
+        done < <(expand_glob "$arg" | sort -z)  # сортировка по полному имени
+        (( ${#matched[@]} > 0 )) || die "по шаблону '$arg' файлы не найдены"
+        files+=("${matched[@]}")
+    else
+        die "файл не найден: $arg"
+    fi
+done
+
+for f in "${files[@]}"; do
+    [[ -f $f ]] || die "не является обычным файлом: $f"
+    [[ -r $f ]] || die "нет прав на чтение: $f"
+    case $f in
+        *$'\n'*) die "переводы строк в именах файлов не поддерживаются: $f" ;;
+    esac
+    case $f in
+        *.[jJ][pP][gG]|*.[jJ][pP][eE][gG]|*.[pP][nN][gG]) ;;
+        *) die "поддерживаются только jpg/jpeg/png: $f" ;;
+    esac
+done
+
+# ---------------------------------------------------- временные директории ---
+tmp_base=${TMPDIR:-/tmp}
+tmp_base=${tmp_base%/}
+workdir=""
+auto_dir=""
+ok=0
+
+cleanup() {
+    [[ -n $workdir ]] && rm -rf -- "$workdir"
+    if (( ! ok )) && [[ -n $auto_dir ]]; then
+        rm -rf -- "$auto_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ----------------------------------------------------------- выходной файл ---
+if [[ -n $output ]]; then
+    case $output in
+        *.[mM][pP]4) ;;
+        *) die "файл --output должен иметь расширение .mp4: $output" ;;
+    esac
+    out_parent=${output%/*}
+    [[ $out_parent == "$output" ]] && out_parent=.        # путь без «/»
+    [[ -z $out_parent ]] && out_parent=/                  # файл в корне
+    [[ -d $out_parent ]] || die "директория не существует: $out_parent"
+    [[ -w $out_parent ]] || die "нет прав на запись в директорию: $out_parent"
+    [[ -d $output ]] && die "--output указывает на директорию: $output"
+    print_path=0
+else
+    auto_dir=$(mktemp -d "$tmp_base/images2video.XXXXXX") \
+        || die "не удалось создать временную директорию"
+    output=$auto_dir/video.mp4
+    print_path=1
+fi
+
+workdir=$(mktemp -d "$tmp_base/images2video.work.XXXXXX") \
+    || die "не удалось создать рабочую директорию"
+
+# ------------------------------------------------------ размер кадра видео ---
+# Берём размер первой картинки; остальные вписываются в него с чёрными полями.
+first=${files[0]}
+case $first in /*) ;; *) first=$PWD/$first ;; esac
+
+dims=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=width,height -of csv=s=x:p=0 -i "$first" 2>&1) \
+    || die "не удалось прочитать размер картинки: ${files[0]}"
+dims=${dims%%$'\n'*}
+[[ $dims =~ ^[0-9]+x[0-9]+$ ]] || die "не удалось определить размер картинки ${files[0]}: $dims"
+w=${dims%x*}
+h=${dims#*x}
+
+if (( w > MAX_SIDE || h > MAX_SIDE )); then
+    if (( w >= h )); then
+        h=$(( h * MAX_SIDE / w )); w=$MAX_SIDE
+    else
+        w=$(( w * MAX_SIDE / h )); h=$MAX_SIDE
+    fi
+fi
+w=$(( w / 2 * 2 ))          # yuv420p требует чётные размеры
+h=$(( h / 2 * 2 ))
+(( w >= 2 && h >= 2 )) || die "слишком маленький размер картинки: ${files[0]}"
+
+# ---------------------------------------------------------- параметры fps ----
+# frame_dur — сколько секунд показывается каждая картинка.
+# out_fps   — частота кадров самого файла: кратна fps и не меньше MIN_OUT_FPS
+#             (видео с 1 fps плохо дружит с плеерами и перемоткой).
+frame_dur=$(awk -v f="$fps" 'BEGIN { printf "%.6f", 1 / f }')
+out_fps=$(awk -v f="$fps" -v m="$MIN_OUT_FPS" 'BEGIN {
+    if (f >= m) r = f
+    else { k = int(m / f); if (k * f < m) k++; r = k * f }
+    printf "%.4f", r
+}')
+
+# -------------------------- нормализация кадров и список для concat ---------
+# Все картинки приводятся к одному размеру и одному формату (PNG): concat-
+# демультиплексор выбирает декодер по первому файлу, поэтому смесь jpg и png
+# без этого не декодируется.
+norm_vf="scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos"
+norm_vf+=",pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black"
+norm_vf+=",setsar=1,format=rgb24"
+
+list=$workdir/list.txt
+: > "$list" || die "не удалось создать список кадров"
+n=0
+last=""
+for f in "${files[@]}"; do
+    n=$(( n + 1 ))
+    case $f in /*) abs=$f ;; *) abs=$PWD/$f ;; esac
+    printf -v frame '%s/frame_%06d.png' "$workdir" "$n"
+    ffmpeg -hide_banner -loglevel error -nostdin -xerror -y \
+        -i "$abs" -vf "$norm_vf" -frames:v 1 -f image2 -update 1 "$frame" \
+        || die "не удалось обработать картинку: $f"
+    [[ -s $frame ]] || die "не удалось обработать картинку: $f"
+    last=${frame//\'/\'\\\'\'}                   # ' -> '\''
+    printf "file '%s'\nduration %s\n" "$last" "$frame_dur" >> "$list"
+done
+# Особенность concat: длительность последнего файла учитывается только
+# если файл указан ещё раз.
+printf "file '%s'\n" "$last" >> "$list"
+
+# ------------------------------------------------------------------ ffmpeg ---
+vf="scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,fps=${out_fps}"
+
+tmp_video=$workdir/out.mp4
+
+# Тихая аудиодорожка нужна, чтобы Telegram воспринимал файл как обычное видео,
+# а не как «гифку» (беззвучные ролики он может превращать в анимацию).
+ffmpeg -hide_banner -loglevel error -nostdin -xerror -y \
+    -f concat -safe 0 -i "$list" \
+    -f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100" \
+    -map 0:v:0 -map 1:a:0 \
+    -vf "$vf" \
+    -c:v libx264 -preset medium -crf 20 -tune stillimage \
+    -profile:v high -pix_fmt yuv420p \
+    -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
+    -c:a aac -b:a 64k -ar 44100 -ac 2 \
+    -shortest \
+    -movflags +faststart \
+    -f mp4 "$tmp_video" \
+    || die "ffmpeg завершился с ошибкой"
+
+[[ -s $tmp_video ]] || die "ffmpeg не создал выходной файл"
+
+mv -f -- "$tmp_video" "$output" || die "не удалось сохранить результат в $output"
+
+ok=1
+if (( print_path )); then
+    printf '%s\n' "$output"
+fi
+exit 0
