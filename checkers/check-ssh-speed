@@ -13,6 +13,10 @@
 #  - Measures transfer speed in kbit/s
 #  - Performs multiple runs per host and uses median value for stability
 #  - Filters hosts based on minimum required bandwidth threshold
+#  - Allows specifying a per-host SSH username in the host list,
+#    e.g. "user1@192.168.20.2,192.168.20.3": the username before "@"
+#    is used for that host, while entries without "@" fall back to
+#    the global -u/--user value.
 #
 #  Key features:
 #  - Parallel execution across multiple hosts
@@ -25,6 +29,10 @@
 #  Example:
 #      ./check-ssh-speed -n 2 -l 64 -c 5 -t 10 -i ~/.ssh/id_rsa \
 #      -u user1 192.168.20.2,192.168.20.3,192.168.20.5
+#
+#  Per-host users (overrides -u for the matched host):
+#      ./check-ssh-speed -n 2 -l 64 -u admin \
+#      "user1@82.2.2.2,4.4.4.2"
 #
 #  Note: high parallelism (-n) increases per-check time,
 #  so consider raising the timeout (-t) accordingly.
@@ -40,6 +48,16 @@ import subprocess
 import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+def parse_host(entry, default_user):
+    """Split "user@ip" into (user, ip). Falls back to default_user when the
+    entry is a bare IP/hostname without a "@" part."""
+    if "@" in entry:
+        user, _, ip = entry.partition("@")
+        if user and ip:
+            return user, ip
+    return default_user, entry
 
 
 def build_ssh_cmd(user, ip, key, timeout):
@@ -100,11 +118,11 @@ def run_single_test(ip, user, key, timeout, test_kb):
     return (bps * 8) / 1024  # kbit/s
 
 
-def run_speed_test(ip, args):
+def run_speed_test(ip, user, args):
     results = []
 
     for _ in range(args.count):
-        speed = run_single_test(ip, args.user, args.key, args.timeout, args.test_kb)
+        speed = run_single_test(ip, user, args.key, args.timeout, args.test_kb)
 
         if speed is not None:
             results.append(speed)
@@ -115,8 +133,8 @@ def run_speed_test(ip, args):
     return statistics.median(results)
 
 
-def check_ip(ip, args):
-    speed = run_speed_test(ip, args)
+def check_ip(ip, user, args):
+    speed = run_speed_test(ip, user, args)
 
     if speed is None:
         return (ip, False, 0)
@@ -144,15 +162,25 @@ def main():
 
     args = parser.parse_args()
 
-    ips = [ip.strip() for ip in args.ips.split(",") if ip.strip()]
+    entries = [ip.strip() for ip in args.ips.split(",") if ip.strip()]
+
+    # Parse each "user@ip" entry into a clean (user, ip) pair; entries without a
+    # "@" fall back to the global -u/--user default.
+    targets = []
+    for entry in entries:
+        user, ip = parse_host(entry, args.user)
+        targets.append((ip, user))
 
     print(
-        f"Checking {len(ips)} hosts | threads={args.n} | "
+        f"Checking {len(targets)} hosts | threads={args.n} | "
         f"limit={args.l} kbit/s | runs={args.count}"
     )
 
     with ThreadPoolExecutor(max_workers=args.n) as executor:
-        futures = {executor.submit(check_ip, ip, args): ip for ip in ips}
+        futures = {
+            executor.submit(check_ip, ip, user, args): f"{user}@{ip}"
+            for ip, user in targets
+        }
 
         for f in as_completed(futures):
             ip, ok, speed = f.result()
