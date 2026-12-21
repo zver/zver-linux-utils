@@ -44,19 +44,20 @@ fi
 # Build SSH config
 # -------------------------
 cat > "$CONFIG_FILE" <<EOF
+Host *
+    IdentitiesOnly yes
+    PreferredAuthentications publickey
+    PasswordAuthentication no
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
 Host jump
     HostName ${BEST_JUMP_HOST:-empty}
     User ${SSH_JUMP_USER:-empty}
     IdentityFile ${SSH_JUMP_KEY_FILE:-empty}
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
-
 Host target
     HostName $SSH_HOST
     User $SSH_USER
     IdentityFile $SSH_KEY_FILE
-    StrictHostKeyChecking no
-    UserKnownHostsFile /dev/null
 EOF
 
 if [[ -n "${BEST_JUMP_HOST:-}" ]]; then
